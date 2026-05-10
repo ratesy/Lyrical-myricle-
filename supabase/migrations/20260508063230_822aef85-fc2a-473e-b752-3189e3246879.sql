@@ -1,0 +1,1 @@
+CREATE POLICY "Main profile updates beats" ON public.beats FOR UPDATE USING (is_main_profile(auth.uid())) WITH CHECK (is_main_profile(auth.uid()));

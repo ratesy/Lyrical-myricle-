@@ -1,0 +1,7 @@
+project_id = "urrjvtdtwlgkzgqyilzi"
+
+[functions.mentor-chat]
+verify_jwt = true
+
+[functions.improve-flow]
+verify_jwt = true

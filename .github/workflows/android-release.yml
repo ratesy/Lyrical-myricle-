@@ -1,0 +1,146 @@
+name: Android Release (Play Internal Testing)
+
+# Triggers:
+#   - Push a tag like v1.0.0 -> builds + uploads to Play Internal track
+#   - Manually via "Run workflow" in the Actions tab (uses the input version)
+#
+# Required repo secrets:
+#   ANDROID_KEYSTORE_BASE64    - upload keystore (base64 of .jks)
+#   ANDROID_KEYSTORE_PASSWORD  - keystore password
+#   ANDROID_KEY_ALIAS          - key alias
+#   ANDROID_KEY_PASSWORD       - key password
+#   PLAY_SERVICE_ACCOUNT_JSON  - Google Play service account JSON
+#                                (only needed AFTER first manual upload to Play)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (e.g. 1.0.1) — only used when run manually"
+        required: true
+        default: "0.1.0"
+      upload_to_play:
+        description: "Upload to Play Internal track? (false for first build)"
+        required: true
+        default: "false"
+        type: choice
+        options: ["true", "false"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building version $VERSION"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0"
+
+      - name: Install ImageMagick (for notification icon)
+        run: sudo apt-get update && sudo apt-get install -y imagemagick
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Generate Android project
+        run: bunx cap add android
+
+      - name: Generate icons + splash
+        run: bun run android:assets
+
+      - name: Generate notification icon
+        run: bun run android:notification-icon
+
+      - name: Sync Capacitor
+        run: bunx cap sync android
+
+      - name: Add microphone permissions to AndroidManifest
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q "RECORD_AUDIO" "$MANIFEST"; then
+            sed -i 's|<application|<uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application|' "$MANIFEST"
+          fi
+
+      - name: Bump version in build.gradle
+        run: node scripts/bump-version.mjs "v${{ steps.ver.outputs.version }}"
+
+      - name: Decode keystore
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/app/upload-keystore.jks
+          ls -la android/app/upload-keystore.jks
+
+      - name: Inject signing config into build.gradle
+        run: python3 scripts/inject-signing-config.py
+
+      - name: Show build.gradle
+        run: cat android/app/build.gradle
+
+      - name: Build signed AAB
+        env:
+          KS_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: android
+        run: ./gradlew bundleRelease
+
+      - name: Build signed APK (for direct sideload)
+        env:
+          KS_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: android
+        run: ./gradlew assembleRelease
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-${{ steps.ver.outputs.version }}
+          path: |
+            android/app/build/outputs/bundle/release/app-release.aab
+            android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
+
+      - name: Attach to GitHub Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            android/app/build/outputs/bundle/release/app-release.aab
+            android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload to Play Internal track
+        if: ${{ github.event_name == 'push' || inputs.upload_to_play == 'true' }}
+        continue-on-error: true
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: app.lovable.lyricalmiricals
+          releaseFiles: android/app/build/outputs/bundle/release/app-release.aab
+          track: internal
+          status: completed

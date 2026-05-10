@@ -1,0 +1,1 @@
+REVOKE EXECUTE ON FUNCTION public.log_ticket_status_change() FROM PUBLIC, anon, authenticated;
